@@ -1334,10 +1334,7 @@ pub fn text_in(report: &Report, locale: &str) -> String {
         // With errors printed, the note follows them; it covers these
         // findings too. Superseded errors, and the driver's records sqlcmd
         // does not print, are in the JSON report only.
-        let none_printed = report
-            .errors
-            .iter()
-            .all(|e| e.superseded || (e.source == "driver" && e.printed.is_none()));
+        let none_printed = !errors_printed(report);
         if none_printed && quotes_messages(report) {
             let _ = writeln!(
                 out,
@@ -1703,21 +1700,32 @@ pub fn json_in(report: &Report, locale: &str) -> Result<String, serde_json::Erro
             .collect(),
         // Free text can hold names sqlcmd cannot recognize: flagged for
         // review, with or without local detail, in the text report's words.
-        review_before_sharing: {
-            let mut notes = Vec::new();
-            // Each is flagged on its own: the text prints the findings'
-            // sentence when no error is printed (every one superseded), and
-            // the JSON keeps those errors.
-            if !report.errors.is_empty() {
-                notes.push(tr(locale, "diagnose.review_errors_before_sharing", &[]));
-            }
-            if quotes_messages(report) {
-                notes.push(tr(locale, "diagnose.review_findings_before_sharing", &[]));
-            }
-            notes
-        },
+        review_before_sharing: review_notes(report, locale),
     };
     to_json_string(&document, ONE_LINE_DEPTH)
+}
+
+/// Whether the text report prints any error: not a superseded one, nor a
+/// driver record sqlcmd itself does not print.
+fn errors_printed(report: &Report) -> bool {
+    report
+        .errors
+        .iter()
+        .any(|e| !e.superseded && (e.source != "driver" || e.printed.is_some()))
+}
+
+/// The sentences asking to review free text before sharing, as the text
+/// report prints them: one after the printed errors, which covers the
+/// findings too, or, when no error is printed, the findings' own when one
+/// quotes a message.
+fn review_notes(report: &Report, locale: &str) -> Vec<String> {
+    if errors_printed(report) {
+        vec![tr(locale, "diagnose.review_errors_before_sharing", &[])]
+    } else if quotes_messages(report) {
+        vec![tr(locale, "diagnose.review_findings_before_sharing", &[])]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Whether a finding quotes a message from outside sqlcmd.
@@ -1751,7 +1759,7 @@ struct ReportView<'a> {
     deepest_phase_evaluated: Option<&'static str>,
     start_time: String,
     #[serde(skip_serializing_if = "Option::is_none", rename = "login")]
-    authentication: Option<AuthenticationView>,
+    authentication: Option<AuthenticationView<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     server: Option<ServerView<'a>>,
     findings: Vec<FindingView>,
@@ -1942,8 +1950,8 @@ struct ExitCategoryView {
 }
 
 #[derive(Serialize)]
-struct AuthenticationView {
-    method: &'static str,
+struct AuthenticationView<'a> {
+    method: &'a str,
     outcome: &'static str,
 }
 
@@ -2617,7 +2625,7 @@ mod tests {
         }
         report.limitations = vec![LocalizedText::new(
             "diagnose.limitation.mssql_tds",
-            "The connection attempt is made with the mssql-tds client, which reports its pre-login, TLS and login phases; it is not the ODBC driver sqlcmd uses for queries, so TLS and login behavior can differ from a query run.",
+            "This connection attempt is diagnose's own, made separately from the connection sqlcmd makes for a query. It reports its pre-login, TLS and login phases, but TLS and login behavior can differ from a query run.",
             vec![],
         )];
         report
@@ -2810,12 +2818,66 @@ Limitations:
             rendered.contains("Review findings before sharing"),
             "{rendered}"
         );
-        // The JSON flags the same findings, and the errors it keeps.
+        // The JSON mirrors the text: the superseded errors it keeps print no
+        // note of their own.
         let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
         assert_eq!(
             value["reviewBeforeSharing"],
-            serde_json::json!([ERRORS_NOTE, FINDINGS_NOTE])
+            serde_json::json!([FINDINGS_NOTE])
         );
+    }
+
+    /// The JSON's review notes are the sentences the text prints: one after
+    /// the printed errors, which covers the findings too; the findings' own
+    /// only when no error is printed (superseded, or a driver record sqlcmd
+    /// does not print); none otherwise.
+    #[test]
+    fn the_json_review_notes_are_the_ones_the_text_prints() {
+        let quoting = || Finding {
+            certainty: Certainty::Informational,
+            check: CheckId::ConnectionAttempt,
+            text: "The driver said: gone.".into(),
+            quotes_message: true,
+        };
+        let notes = |report: &Report| -> Vec<String> {
+            let value: serde_json::Value = serde_json::from_str(&json(report).unwrap()).unwrap();
+            serde_json::from_value(value["reviewBeforeSharing"].clone()).unwrap()
+        };
+        let printed_in_text = |report: &Report| {
+            let rendered = text(report);
+            (
+                rendered
+                    .matches("Review error messages before sharing")
+                    .count(),
+                rendered.matches("Review findings before sharing").count(),
+            )
+        };
+
+        // A printed error and a quoting finding: the errors' note only.
+        let mut report = passing_report();
+        report.findings.push(quoting());
+        report.errors = vec![super::super::ErrorRecord::new(
+            "os",
+            CheckId::ConnectionAttempt,
+            "gone",
+        )];
+        assert_eq!(notes(&report), [ERRORS_NOTE]);
+        assert_eq!(printed_in_text(&report), (1, 0));
+
+        // A driver record sqlcmd does not print, and a superseded error: no
+        // error is printed, so the quoting finding carries its own note.
+        let driver = super::super::ErrorRecord::new("driver", CheckId::ConnectionAttempt, "x");
+        assert!(driver.printed.is_none());
+        let mut superseded = super::super::ErrorRecord::new("os", CheckId::TcpConnect, "gone");
+        superseded.superseded = true;
+        report.errors = vec![driver, superseded];
+        assert_eq!(notes(&report), [FINDINGS_NOTE]);
+        assert_eq!(printed_in_text(&report), (0, 1));
+
+        // Neither: no note, and the same errors without a quoting finding.
+        report.findings[0].quotes_message = false;
+        assert!(notes(&report).is_empty());
+        assert_eq!(printed_in_text(&report), (0, 0));
     }
 
     /// Errors of a transport the client moved past are in the JSON report
@@ -3146,13 +3208,13 @@ Limitations:
         assert!(value["server"].get("encrypted").is_none(), "{value:#}");
     }
 
-    /// sqlcmd's own driver connection failed and mssql-tds connected for
+    /// sqlcmd's own connection failed and diagnose's own check connected for
     /// evidence: its outcome leads the phases, which are its own.
     #[test]
     fn the_diagnostic_clients_outcome_leads_its_phases() {
         for (phases, expected) in [
-            (true, "mssql-tds connected: pre-login 1 ms"),
-            (false, "mssql-tds failed"),
+            (true, "diagnose's own check: connected (pre-login 1 ms"),
+            (false, "diagnose's own check: failed"),
         ] {
             let mut report = passing_report();
             let attempt = report

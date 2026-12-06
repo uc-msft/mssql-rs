@@ -8,6 +8,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-sqlcmd`: sqlcmd diagnose's report messages that named internals
+  (`mssql-tds`, "the diagnostic client", "the ODBC driver") now speak of
+  "sqlcmd's own connection" and "diagnose's own check" or "a separate
+  connection made by diagnose", with the same meaning and attribution; ids,
+  placeholders and JSON keys are unchanged, and no translation of them
+  existed yet.
+
+- `mssql-sqlcmd`: sqlcmd diagnose's JSON `reviewBeforeSharing` now has the
+  sentences the text report prints (one, the errors note, when an error is
+  printed; the findings note only when none is and a finding quotes a message),
+  not both independently. A limitation that sqlcmd's driver does not report the
+  package it negotiated is no longer stated when the driver's own attempt
+  failed.
+
+- `mssql-sqlcmd`: sqlcmd diagnose no longer reports an SPN, a Kerberos ticket
+  cache or the Kerberos limitations (SPN, encryption types, KDC time) for an
+  integrated login whose endpoint is this computer over shared memory, or, on
+  Windows only, the loopback over TCP (the final host after a routing
+  redirect), where the login ends on NTLM, unless diagnose's own login to it
+  negotiated Kerberos with the SPN. Off Windows a loopback login
+  still uses Kerberos and keeps them. The clock limitation is
+  then worded without the KDC, and one limitation says it is not known whether
+  the login used Kerberos or NTLM. Remote endpoints, and this computer's own
+  name over TCP, are unchanged.
+
+- `mssql-sqlcmd`: a data source that sets `Authentication` (a login method
+  outside the modeled ones, e.g. `ActiveDirectoryMsi`) or `ClientCertificate`
+  can be reported by the library, which states a limitation; the library does
+  not evaluate either. Native sqlcmd still refuses these data sources until
+  its own change passes the new fields (pending). The
+  C request struct gains the appended `authentication_name` and
+  `client_certificate_set` and `MSSQL_SQLCMD_AUTH_OTHER` (5). The library
+  makes no login of its own with such a method and no TLS handshake of its own
+  with a client certificate (only whether it is set is given, never its
+  value); sqlcmd's own connection attempt shows whether it works (AB#50978).
+
+- `mssql-sqlcmd`: a `serverList` output entry and the C function
+  `mssql_sqlcmd_json_add_server_list` for `sqlcmd -L`/`-Lc` with `--format
+  json`: the discovered server names in order, an empty list for none found,
+  and no entry (only `error` entries) for a failed discovery. A proposal under
+  contract version 1.0; native sqlcmd does not call it yet (AB#49012).
+
 - `mssql-sqlcmd`/`mssql-tds`: sqlcmd diagnose reports the endpoint a routing
   redirect sent the client to and the TCP connect there; the server
   certificate's validity (by the client's clock), name match, validation
