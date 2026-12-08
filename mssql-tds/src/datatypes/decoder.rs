@@ -72,6 +72,14 @@ macro_rules! read_sync_first {
     }};
 }
 
+macro_rules! read_value_length {
+    ($reader:expr) => {{
+        let length = read_sync_first!($reader, try_read_byte, read_byte);
+        $reader.claim_value_bytes(length as usize)?;
+        length
+    }};
+}
+
 // Offers the writer a destination for a PLP value's payload, falling back to an
 // owned `Vec` when it declines.
 //
@@ -170,6 +178,7 @@ where
         ))
     })?;
 
+    crate::decode_limits::claim_decryption(reader, crypto_metadata.base_data_type, cipher.len())?;
     decryptor.decrypt(crypto_metadata, &cipher)
 }
 
@@ -437,6 +446,7 @@ impl PlpChunkStreamReader {
                     "PLP length {declared_len} (raw i64: {raw_len_i64}) exceeds maximum allowed size of {MAX_PLP_SIZE} bytes"
                 )));
             }
+            reader.claim_value_bytes(declared_len)?;
             PlpChunkReadLength::Known(raw_len)
         };
 
@@ -766,6 +776,9 @@ impl PlpChunkStreamReader {
         }
 
         let chunk_len = read_sync_first!(reader, try_read_uint32, read_uint32) as usize;
+        if matches!(self.length, PlpChunkReadLength::Unknown) {
+            reader.claim_value_bytes(chunk_len)?;
+        }
         self.accept_chunk_length(chunk_len)
     }
 
@@ -879,6 +892,7 @@ impl PlpColumnStream {
         T: TdsPacketReader + Send + Sync,
     {
         let (plp_type, collation) = Self::type_from_metadata(metadata)?;
+        reader.begin_decode_value(metadata.data_type);
         let inner = match PlpChunkStreamReader::begin(reader).await? {
             None => return Ok(None),
             Some(r) => r,
@@ -1825,6 +1839,9 @@ impl GenericDecoder {
                 ))
             })?;
 
+        reader.begin_decode_value(tds_type);
+        reader.claim_value_bytes(data_length as usize)?;
+
         let col_value = match variant_prop_bytes {
             0 => {
                 self.decode_zero_propbyte_variant(reader, tds_type, data_length)
@@ -1935,7 +1952,7 @@ impl GenericDecoder {
         T: TdsPacketReader + Send + Sync,
     {
         // Decimal/numeric data type has 1 byte length.
-        let length = read_sync_first!(reader, try_read_byte, read_byte);
+        let length = read_value_length!(reader);
         let TypeInfoVariant::VarLenPrecisionScale(_, _, precision, scale) =
             metadata.type_info.type_info_variant
         else {
@@ -2262,6 +2279,7 @@ impl GenericDecoder {
 
         // Read raw element bytes (let SqlVector parse based on base_type)
         let element_bytes = length_prefix_value - VECTOR_HEADER_SIZE;
+        reader.claim_value_bytes(element_bytes)?;
         let mut raw_bytes = vec![0u8; element_bytes];
         reader.read_bytes(&mut raw_bytes).await?;
 
@@ -2345,7 +2363,12 @@ impl GenericDecoder {
             // zero-fills every byte immediately before the read overwrites it,
             // and SQL Server sends `varbinary(max)` in 8000-byte chunks, so a
             // multi-gigabyte value repeats that hundreds of thousands of times.
-            plp_buffer.reserve(chunk_len);
+            reader.claim_value_bytes(chunk_len)?;
+            if reader.has_decode_limits() {
+                plp_buffer.reserve_exact(chunk_len);
+            } else {
+                plp_buffer.reserve(chunk_len);
+            }
             let read = reader
                 .read_bytes_uninit(&mut plp_buffer.spare_capacity_mut()[..chunk_len])
                 .await?;
@@ -2410,6 +2433,7 @@ impl GenericDecoder {
                 "PLP length {capacity} (raw i64: {long_len_i64}) exceeds maximum allowed size of {MAX_PLP_SIZE} bytes"
             )));
         }
+        reader.claim_value_bytes(capacity)?;
         Ok(PlpFraming::Known(capacity))
     }
 
@@ -2479,6 +2503,13 @@ impl GenericDecoder {
         T: TdsPacketReader + Send + Sync,
         W: RowWriter + ?Sized,
     {
+        reader.begin_decode_value(metadata.data_type);
+        if matches!(
+            metadata.type_info.type_info_variant,
+            TypeInfoVariant::FixedLen(_)
+        ) {
+            reader.claim_value_bytes(metadata.type_info.length)?;
+        }
         match metadata.data_type {
             // === Fixed-length integer types ===
             TdsDataType::Int1 => {
@@ -2494,7 +2525,7 @@ impl GenericDecoder {
                 writer.write_i64(col, read_sync_first!(reader, try_read_int64, read_int64));
             }
             TdsDataType::IntN => {
-                let byte_len = read_sync_first!(reader, try_read_byte, read_byte);
+                let byte_len = read_value_length!(reader);
                 match byte_len {
                     1 => writer.write_u8(col, read_sync_first!(reader, try_read_byte, read_byte)),
                     2 => {
@@ -2530,7 +2561,7 @@ impl GenericDecoder {
                 );
             }
             TdsDataType::FltN => {
-                let length = read_sync_first!(reader, try_read_byte, read_byte);
+                let length = read_value_length!(reader);
                 match length {
                     0 => writer.write_null(col),
                     4 => writer.write_f32(
@@ -2549,7 +2580,7 @@ impl GenericDecoder {
                 writer.write_bool(col, read_sync_first!(reader, try_read_byte, read_byte) == 1);
             }
             TdsDataType::BitN => {
-                let byte_len = read_sync_first!(reader, try_read_byte, read_byte);
+                let byte_len = read_value_length!(reader);
                 if byte_len > 0 {
                     writer.write_bool(col, read_sync_first!(reader, try_read_byte, read_byte) == 1);
                 } else {
@@ -2565,7 +2596,7 @@ impl GenericDecoder {
                 writer.write_money(col, self.read_money8(reader).await?);
             }
             TdsDataType::MoneyN => {
-                let byte_len = read_sync_first!(reader, try_read_byte, read_byte);
+                let byte_len = read_value_length!(reader);
                 match byte_len {
                     4 => writer.write_smallmoney(col, self.read_money4(reader).await?),
                     8 => writer.write_money(col, self.read_money8(reader).await?),
@@ -2614,6 +2645,7 @@ impl GenericDecoder {
                             "BigBinary length {length} exceeds maximum allowed size of {MAX_ALLOC_SIZE} bytes"
                         )));
                     }
+                    reader.claim_value_bytes(length as usize)?;
                     if let Some(bytes) = reader.try_read_slice(length as usize) {
                         writer.write_bytes(col, Cow::Borrowed(bytes));
                     } else {
@@ -2660,6 +2692,7 @@ impl GenericDecoder {
                                 "BigVarBinary length {length} exceeds maximum allowed size of {MAX_ALLOC_SIZE} bytes"
                             )));
                         }
+                        reader.claim_value_bytes(length as usize)?;
                         if let Some(bytes) = reader.try_read_slice(length as usize) {
                             writer.write_bytes(col, Cow::Borrowed(bytes));
                         } else {
@@ -2687,7 +2720,7 @@ impl GenericDecoder {
                 );
             }
             TdsDataType::DateTimeN => {
-                let length = read_sync_first!(reader, try_read_byte, read_byte);
+                let length = read_value_length!(reader);
                 match length {
                     0 => writer.write_null(col),
                     4 => writer.write_smalldatetime(col, self.read_small_datetime(reader).await?),
@@ -2695,7 +2728,7 @@ impl GenericDecoder {
                 }
             }
             TdsDataType::DateN => {
-                let length = read_sync_first!(reader, try_read_byte, read_byte);
+                let length = read_value_length!(reader);
                 if length == 0 {
                     writer.write_null(col);
                 } else {
@@ -2703,7 +2736,7 @@ impl GenericDecoder {
                 }
             }
             TdsDataType::TimeN => {
-                let length = read_sync_first!(reader, try_read_byte, read_byte);
+                let length = read_value_length!(reader);
                 if length == 0 {
                     writer.write_null(col);
                 } else {
@@ -2723,7 +2756,7 @@ impl GenericDecoder {
                 }
             }
             TdsDataType::DateTime2N => {
-                let length = read_sync_first!(reader, try_read_byte, read_byte);
+                let length = read_value_length!(reader);
                 if length == 0 {
                     writer.write_null(col);
                 } else {
@@ -2744,7 +2777,7 @@ impl GenericDecoder {
                 }
             }
             TdsDataType::DateTimeOffsetN => {
-                let length = read_sync_first!(reader, try_read_byte, read_byte);
+                let length = read_value_length!(reader);
                 if length == 0 {
                     writer.write_null(col);
                 } else {
@@ -2767,7 +2800,7 @@ impl GenericDecoder {
 
             // === GUID ===
             TdsDataType::Guid => {
-                let length = read_sync_first!(reader, try_read_byte, read_byte);
+                let length = read_value_length!(reader);
                 if length == 0 {
                     writer.write_null(col);
                 } else {
@@ -2822,6 +2855,13 @@ impl SqlTypeDecode for GenericDecoder {
     where
         T: TdsPacketReader + Send + Sync,
     {
+        reader.begin_decode_value(metadata.data_type);
+        if matches!(
+            metadata.type_info.type_info_variant,
+            TypeInfoVariant::FixedLen(_)
+        ) {
+            reader.claim_value_bytes(metadata.type_info.length)?;
+        }
         let result = match metadata.data_type {
             TdsDataType::Int1 => {
                 let value = read_sync_first!(reader, try_read_byte, read_byte);
@@ -2850,7 +2890,7 @@ impl SqlTypeDecode for GenericDecoder {
             TdsDataType::Money4 => ColumnValues::SmallMoney(self.read_money4(reader).await?),
             TdsDataType::Money => ColumnValues::Money(self.read_money8(reader).await?),
             TdsDataType::MoneyN => {
-                let byte_len = read_sync_first!(reader, try_read_byte, read_byte);
+                let byte_len = read_value_length!(reader);
                 match byte_len {
                     4 => ColumnValues::SmallMoney(self.read_money4(reader).await?),
                     8 => ColumnValues::Money(self.read_money8(reader).await?),
@@ -2893,7 +2933,7 @@ impl SqlTypeDecode for GenericDecoder {
                 ColumnValues::DateTime(value)
             }
             TdsDataType::IntN => {
-                let byte_len = read_sync_first!(reader, try_read_byte, read_byte);
+                let byte_len = read_value_length!(reader);
                 self.read_intn(reader, byte_len).await?
             }
             TdsDataType::BigBinary => {
@@ -2907,6 +2947,7 @@ impl SqlTypeDecode for GenericDecoder {
                             "BigBinary length {length} exceeds maximum allowed size of {MAX_ALLOC_SIZE} bytes"
                         )));
                     }
+                    reader.claim_value_bytes(length as usize)?;
                     let mut bytes = vec![0u8; length as usize];
                     reader.read_bytes(&mut bytes).await?;
                     ColumnValues::Bytes(bytes)
@@ -2930,6 +2971,7 @@ impl SqlTypeDecode for GenericDecoder {
                                 "BigVarBinary length {length} exceeds maximum allowed size of {MAX_ALLOC_SIZE} bytes"
                             )));
                         }
+                        reader.claim_value_bytes(length as usize)?;
                         let mut bytes = vec![0u8; length as usize];
                         reader.read_bytes(&mut bytes).await?;
                         ColumnValues::Bytes(bytes)
@@ -2962,7 +3004,7 @@ impl SqlTypeDecode for GenericDecoder {
             }
             TdsDataType::Vector => self.decode_vector(reader, metadata).await?,
             TdsDataType::BitN => {
-                let byte_len = read_sync_first!(reader, try_read_byte, read_byte);
+                let byte_len = read_value_length!(reader);
                 if byte_len > 0 {
                     let value = read_sync_first!(reader, try_read_byte, read_byte);
                     ColumnValues::Bit(value == 1)
@@ -2971,12 +3013,12 @@ impl SqlTypeDecode for GenericDecoder {
                 }
             }
             TdsDataType::Guid => {
-                let length = read_sync_first!(reader, try_read_byte, read_byte);
+                let length = read_value_length!(reader);
                 Self::read_guid(reader, length).await?
             }
             TdsDataType::FltN => {
                 // This is variable length float, hence the length needs to be read first
-                let length = read_sync_first!(reader, try_read_byte, read_byte);
+                let length = read_value_length!(reader);
                 if length == 0 {
                     return Ok(ColumnValues::Null);
                 }
@@ -2989,7 +3031,7 @@ impl SqlTypeDecode for GenericDecoder {
                 }
             }
             TdsDataType::DateTimeN => {
-                let length = read_sync_first!(reader, try_read_byte, read_byte);
+                let length = read_value_length!(reader);
                 // If length is 0, then it is NULL
                 if length == 0 {
                     return Ok(ColumnValues::Null);
@@ -3003,11 +3045,11 @@ impl SqlTypeDecode for GenericDecoder {
                 }
             }
             TdsDataType::DateN => {
-                let length = read_sync_first!(reader, try_read_byte, read_byte);
+                let length = read_value_length!(reader);
                 return Self::read_daten(reader, length).await;
             }
             TdsDataType::TimeN => {
-                let length = read_sync_first!(reader, try_read_byte, read_byte);
+                let length = read_value_length!(reader);
                 match length {
                     0 => return Ok(ColumnValues::Null),
                     _ => {
@@ -3027,7 +3069,7 @@ impl SqlTypeDecode for GenericDecoder {
                 }
             }
             TdsDataType::DateTime2N => {
-                let length = read_sync_first!(reader, try_read_byte, read_byte);
+                let length = read_value_length!(reader);
                 match length {
                     0 => Ok(ColumnValues::Null),
                     _ => {
@@ -3045,7 +3087,7 @@ impl SqlTypeDecode for GenericDecoder {
                 }
             }?,
             TdsDataType::DateTimeOffsetN => {
-                let length = read_sync_first!(reader, try_read_byte, read_byte);
+                let length = read_value_length!(reader);
                 match length {
                     0 => Ok(ColumnValues::Null),
                     _ => {
@@ -3078,6 +3120,7 @@ impl SqlTypeDecode for GenericDecoder {
                             "Image length {length} exceeds maximum allowed size of {MAX_ALLOC_SIZE} bytes"
                         )));
                     }
+                    reader.claim_value_bytes(length)?;
                     let mut buffer = vec![0u8; length];
                     reader.read_bytes(&mut buffer).await?;
                     ColumnValues::Bytes(buffer)
@@ -3195,6 +3238,7 @@ impl StringDecoder {
                 )));
             }
 
+            reader.claim_value_bytes(length)?;
             let bytes = if length == 0 {
                 Vec::new()
             } else {
@@ -3207,12 +3251,15 @@ impl StringDecoder {
             let length = read_sync_first!(reader, try_read_uint16, read_uint16) as usize;
             if length == 0xFFFF {
                 writer.write_null(col);
-            } else if let Some(bytes) = reader.try_read_slice(length) {
-                writer.write_string(col, Cow::Borrowed(bytes), encoding_type);
             } else {
-                let mut buffer = vec![0u8; length];
-                reader.read_bytes(&mut buffer).await?;
-                writer.write_string(col, Cow::Owned(buffer), encoding_type);
+                reader.claim_value_bytes(length)?;
+                if let Some(bytes) = reader.try_read_slice(length) {
+                    writer.write_string(col, Cow::Borrowed(bytes), encoding_type);
+                } else {
+                    let mut buffer = vec![0u8; length];
+                    reader.read_bytes(&mut buffer).await?;
+                    writer.write_string(col, Cow::Owned(buffer), encoding_type);
+                }
             }
         }
         Ok(())
@@ -3278,6 +3325,7 @@ impl SqlTypeDecode for StringDecoder {
                 )));
             }
 
+            reader.claim_value_bytes(length)?;
             let sql_string = if length == 0 {
                 // Create empty SqlString with appropriate encoding
                 SqlString::new(Vec::new(), encoding_type)
@@ -3292,6 +3340,7 @@ impl SqlTypeDecode for StringDecoder {
             if length == 0xFFFF {
                 Ok(ColumnValues::Null)
             } else {
+                reader.claim_value_bytes(length)?;
                 let mut buffer = vec![0u8; length];
                 reader.read_bytes(&mut buffer).await?;
 

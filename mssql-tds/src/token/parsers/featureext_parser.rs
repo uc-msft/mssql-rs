@@ -36,6 +36,9 @@ where
                 )));
             }
 
+            reader.claim_metadata_bytes(
+                (data_length as usize).saturating_add(4 * size_of::<(FeatureExtension, Vec<u8>)>()),
+            )?;
             let mut feature_data_buffer = vec![0; data_length as usize];
 
             if data_length > 0 {

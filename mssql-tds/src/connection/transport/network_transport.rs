@@ -1384,6 +1384,7 @@ async fn receive_data_classification_internal(
         &TokenType::DataClassification,
         TokenType::DataClassification as u8,
     );
+    transport.charge_decode(1, false)?;
     transport.tds_read_buffer.consume_bytes(1)?;
     DataClassificationTokenParser
         .parse_with_version(transport, version)
@@ -1403,6 +1404,7 @@ struct AttentionDrainContext {
 }
 
 pub(crate) struct NetworkTransport {
+    decode_budget: Option<Box<crate::decode_limits::DecodeBudget>>,
     encryption: Option<NegotiatedEncryptionSetting>,
     packet_size: u32,
     stream: Option<SharedStream>,
@@ -1536,6 +1538,7 @@ impl NetworkTransport {
         use_tds74_tls_wrapping: bool,
     ) -> Self {
         Self {
+            decode_budget: None,
             encryption: None,
             stream: Some(SharedStream::new(stream)),
             ssl_handler,
@@ -1552,6 +1555,43 @@ impl NetworkTransport {
             data_classification_version: None,
             attention_settlement: None,
         }
+    }
+
+    pub(crate) fn set_decode_limits(&mut self, limits: Option<crate::decode_limits::DecodeLimits>) {
+        self.decode_budget =
+            limits.map(|limits| Box::new(crate::decode_limits::DecodeBudget::new(limits)));
+    }
+
+    pub(crate) fn begin_decode_response(&mut self) {
+        if let Some(budget) = self.decode_budget.as_mut() {
+            budget.reset();
+        }
+    }
+
+    fn decode_error_or(&self, error: crate::error::Error) -> crate::error::Error {
+        self.decode_budget
+            .as_ref()
+            .and_then(|budget| budget.failure())
+            .unwrap_or(error)
+    }
+
+    fn charge_decode(&mut self, bytes: usize, value: bool) -> TdsResult<()> {
+        let Some(budget) = self.decode_budget.as_mut() else {
+            return Ok(());
+        };
+        let result = if value {
+            budget.value(bytes)
+        } else {
+            budget.charge(bytes)
+        };
+        if result.is_err() {
+            // A rejected value can leave the parser in the middle of a token.
+            // Drop the socket, not just its liveness flag; never attempt ATTENTION
+            // parsing or session recovery from this offset.
+            self.known_dead = true;
+            self.stream = None;
+        }
+        result
     }
 
     pub(crate) fn notify_encryption_negotiation(
@@ -2533,8 +2573,29 @@ impl TransportSslHandler for NetworkTransport {
 }
 
 impl TdsPacketReader for NetworkTransport {
+    fn has_decode_limits(&self) -> bool {
+        self.decode_budget.is_some()
+    }
+
+    fn begin_decode_value(&mut self, data_type: TdsDataType) {
+        if let Some(budget) = self.decode_budget.as_mut() {
+            budget.begin_value(data_type);
+        }
+    }
+
+    fn claim_value_bytes(&mut self, bytes: usize) -> TdsResult<()> {
+        self.charge_decode(bytes, true)
+    }
+
+    fn claim_metadata_bytes(&mut self, bytes: usize) -> TdsResult<()> {
+        self.charge_decode(bytes, false)
+    }
+
     #[inline]
     fn buffered_slice(&self) -> &[u8] {
+        if self.has_decode_limits() {
+            return &[];
+        }
         self.tds_read_buffer.get_buffered_slice()
     }
 
@@ -2566,62 +2627,96 @@ impl TdsPacketReader for NetworkTransport {
 
     #[inline(always)]
     fn try_read_byte(&mut self) -> Option<u8> {
+        if self.has_decode_limits() {
+            return None;
+        }
         self.tds_read_buffer.try_read_byte()
     }
 
     #[inline(always)]
     fn try_read_int16(&mut self) -> Option<i16> {
+        if self.has_decode_limits() {
+            return None;
+        }
         self.tds_read_buffer.try_read_int16()
     }
 
     #[inline(always)]
     fn try_read_uint16(&mut self) -> Option<u16> {
+        if self.has_decode_limits() {
+            return None;
+        }
         self.tds_read_buffer.try_read_uint16()
     }
 
     #[inline(always)]
     fn try_read_slice(&mut self, length: usize) -> Option<&[u8]> {
+        if self.has_decode_limits() {
+            return None;
+        }
         self.tds_read_buffer.try_read_slice(length)
     }
 
     #[inline(always)]
     fn try_read_uint24(&mut self) -> Option<u32> {
+        if self.has_decode_limits() {
+            return None;
+        }
         self.tds_read_buffer.try_read_uint24()
     }
 
     #[inline(always)]
     fn try_read_int32(&mut self) -> Option<i32> {
+        if self.has_decode_limits() {
+            return None;
+        }
         self.tds_read_buffer.try_read_int32()
     }
 
     #[inline(always)]
     fn try_read_uint32(&mut self) -> Option<u32> {
+        if self.has_decode_limits() {
+            return None;
+        }
         self.tds_read_buffer.try_read_uint32()
     }
 
     #[inline(always)]
     fn try_read_uint40(&mut self) -> Option<u64> {
+        if self.has_decode_limits() {
+            return None;
+        }
         self.tds_read_buffer.try_read_uint40()
     }
 
     #[inline(always)]
     fn try_read_int64(&mut self) -> Option<i64> {
+        if self.has_decode_limits() {
+            return None;
+        }
         self.tds_read_buffer.try_read_int64()
     }
 
     #[inline(always)]
     fn try_read_float32(&mut self) -> Option<f32> {
+        if self.has_decode_limits() {
+            return None;
+        }
         self.tds_read_buffer.try_read_float32()
     }
 
     #[inline(always)]
     fn try_read_float64(&mut self) -> Option<f64> {
+        if self.has_decode_limits() {
+            return None;
+        }
         self.tds_read_buffer.try_read_float64()
     }
 
     async fn read_byte(&mut self) -> TdsResult<u8> {
+        self.charge_decode(1, false)?;
         loop {
-            if let Some(value) = self.try_read_byte() {
+            if let Some(value) = self.tds_read_buffer.try_read_byte() {
                 return Ok(value);
             }
             self.refill_for(1).await?;
@@ -2629,6 +2724,7 @@ impl TdsPacketReader for NetworkTransport {
     }
 
     async fn read_int16_big_endian(&mut self) -> TdsResult<i16> {
+        self.charge_decode(2, false)?;
         while !self.tds_read_buffer.do_we_have_enough_data(2) {
             self.refill_for(2).await?;
         }
@@ -2637,6 +2733,7 @@ impl TdsPacketReader for NetworkTransport {
         Ok(result)
     }
     async fn read_int32_big_endian(&mut self) -> TdsResult<i32> {
+        self.charge_decode(4, false)?;
         while !self.tds_read_buffer.do_we_have_enough_data(4) {
             self.refill_for(4).await?;
         }
@@ -2646,8 +2743,9 @@ impl TdsPacketReader for NetworkTransport {
     }
 
     async fn read_uint40(&mut self) -> TdsResult<u64> {
+        self.charge_decode(5, false)?;
         loop {
-            if let Some(value) = self.try_read_uint40() {
+            if let Some(value) = self.tds_read_buffer.try_read_uint40() {
                 return Ok(value);
             }
             self.refill_for(5).await?;
@@ -2655,40 +2753,45 @@ impl TdsPacketReader for NetworkTransport {
     }
 
     async fn read_float32(&mut self) -> TdsResult<f32> {
+        self.charge_decode(4, false)?;
         loop {
-            if let Some(value) = self.try_read_float32() {
+            if let Some(value) = self.tds_read_buffer.try_read_float32() {
                 return Ok(value);
             }
             self.refill_for(4).await?;
         }
     }
     async fn read_float64(&mut self) -> TdsResult<f64> {
+        self.charge_decode(8, false)?;
         loop {
-            if let Some(value) = self.try_read_float64() {
+            if let Some(value) = self.tds_read_buffer.try_read_float64() {
                 return Ok(value);
             }
             self.refill_for(8).await?;
         }
     }
     async fn read_int16(&mut self) -> TdsResult<i16> {
+        self.charge_decode(2, false)?;
         loop {
-            if let Some(value) = self.try_read_int16() {
+            if let Some(value) = self.tds_read_buffer.try_read_int16() {
                 return Ok(value);
             }
             self.refill_for(2).await?;
         }
     }
     async fn read_uint16(&mut self) -> TdsResult<u16> {
+        self.charge_decode(2, false)?;
         loop {
-            if let Some(value) = self.try_read_uint16() {
+            if let Some(value) = self.tds_read_buffer.try_read_uint16() {
                 return Ok(value);
             }
             self.refill_for(2).await?;
         }
     }
     async fn read_uint24(&mut self) -> TdsResult<u32> {
+        self.charge_decode(3, false)?;
         loop {
-            if let Some(value) = self.try_read_uint24() {
+            if let Some(value) = self.tds_read_buffer.try_read_uint24() {
                 return Ok(value);
             }
             self.refill_for(3).await?;
@@ -2696,8 +2799,9 @@ impl TdsPacketReader for NetworkTransport {
     }
 
     async fn read_int32(&mut self) -> TdsResult<i32> {
+        self.charge_decode(4, false)?;
         loop {
-            if let Some(value) = self.try_read_int32() {
+            if let Some(value) = self.tds_read_buffer.try_read_int32() {
                 return Ok(value);
             }
             self.refill_for(4).await?;
@@ -2705,22 +2809,25 @@ impl TdsPacketReader for NetworkTransport {
     }
 
     async fn read_uint32(&mut self) -> TdsResult<u32> {
+        self.charge_decode(4, false)?;
         loop {
-            if let Some(value) = self.try_read_uint32() {
+            if let Some(value) = self.tds_read_buffer.try_read_uint32() {
                 return Ok(value);
             }
             self.refill_for(4).await?;
         }
     }
     async fn read_int64(&mut self) -> TdsResult<i64> {
+        self.charge_decode(8, false)?;
         loop {
-            if let Some(value) = self.try_read_int64() {
+            if let Some(value) = self.tds_read_buffer.try_read_int64() {
                 return Ok(value);
             }
             self.refill_for(8).await?;
         }
     }
     async fn read_uint64(&mut self) -> TdsResult<u64> {
+        self.charge_decode(8, false)?;
         while !self.tds_read_buffer.do_we_have_enough_data(8) {
             self.refill_for(8).await?;
         }
@@ -2730,6 +2837,7 @@ impl TdsPacketReader for NetworkTransport {
     }
 
     async fn read_bytes(&mut self, buffer: &mut [u8]) -> TdsResult<usize> {
+        self.charge_decode(buffer.len(), false)?;
         let mut total_read = 0;
         let mut length_to_read = buffer.len();
         let mut offset = 0;
@@ -2792,6 +2900,7 @@ impl TdsPacketReader for NetworkTransport {
         &mut self,
         buffer: &mut [std::mem::MaybeUninit<u8>],
     ) -> TdsResult<usize> {
+        self.charge_decode(buffer.len(), false)?;
         let mut total_read = 0;
         let mut length_to_read = buffer.len();
         let mut offset = 0;
@@ -2850,6 +2959,7 @@ impl TdsPacketReader for NetworkTransport {
 
     async fn read_u8_varbyte(&mut self) -> TdsResult<Vec<u8>> {
         let length: u8 = self.read_byte().await?;
+        self.claim_metadata_bytes(length as usize)?;
         let mut result: Vec<u8> = vec![0; length as usize];
         self.read_bytes(&mut result[0..]).await?;
         Ok(result)
@@ -2857,6 +2967,7 @@ impl TdsPacketReader for NetworkTransport {
 
     async fn read_u16_varbyte(&mut self) -> TdsResult<Vec<u8>> {
         let length: u16 = self.read_uint16().await?;
+        self.claim_metadata_bytes(length as usize)?;
         let mut result: Vec<u8> = vec![0; length as usize];
         self.read_bytes(&mut result[0..]).await?;
         Ok(result)
@@ -2888,6 +2999,8 @@ impl TdsPacketReader for NetworkTransport {
         Ok(result)
     }
     async fn read_unicode_with_byte_length(&mut self, byte_length: usize) -> TdsResult<String> {
+        // Raw bytes, UTF-16 scratch, and UTF-8 output including String growth.
+        self.claim_metadata_bytes(byte_length.saturating_mul(5))?;
         let mut byte_buffer: Vec<u8> = vec![0; byte_length];
         let _ = self.read_bytes(&mut byte_buffer[0..]).await?;
 
@@ -2905,6 +3018,7 @@ impl TdsPacketReader for NetworkTransport {
     }
 
     async fn skip_bytes(&mut self, skip_count: usize) -> TdsResult<()> {
+        self.charge_decode(skip_count, false)?;
         let mut length_to_read = skip_count;
         let mut empty_messages = 0u32;
         while length_to_read > 0 {
@@ -2965,6 +3079,9 @@ impl NetworkTransport {
         &mut self,
         context: &ParserContext,
     ) -> TdsResult<Option<RowPauseState>> {
+        if self.has_decode_limits() {
+            return Ok(None);
+        }
         let ParserContext::ColumnMetadata(metadata, decryptor) = context else {
             return Err(crate::error::Error::ProtocolError(
                 "Expected ColumnMetadata in context for row decoding".to_string(),
@@ -3020,6 +3137,9 @@ impl NetworkTransport {
         pause_state: &RowPauseState,
         target: usize,
     ) -> TdsResult<Option<ColumnValues>> {
+        if self.has_decode_limits() {
+            return Ok(None);
+        }
         if target != pause_state.next_column_index {
             return Ok(None);
         }
@@ -3053,6 +3173,9 @@ impl NetworkTransport {
         pause_state: &RowPauseState,
         target: usize,
     ) -> TdsResult<Option<(ColumnValues, Option<TdsDataType>)>> {
+        if self.has_decode_limits() {
+            return Ok(None);
+        }
         if target != pause_state.next_column_index {
             return Ok(None);
         }
@@ -3096,6 +3219,9 @@ impl NetworkTransport {
         pause_state: &RowPauseState,
         target: usize,
     ) -> TdsResult<Option<Option<PlpColumnStream>>> {
+        if self.has_decode_limits() {
+            return Ok(None);
+        }
         let Some(metadata) = pause_state.metadata.columns.get(target) else {
             return Ok(None);
         };
@@ -3124,6 +3250,9 @@ impl NetworkTransport {
         target: usize,
         out: &mut [u8],
     ) -> TdsResult<CompleteBufferedPlp> {
+        if self.has_decode_limits() {
+            return Ok(None);
+        }
         let Some(metadata) = pause_state.metadata.columns.get(target) else {
             return Ok(None);
         };
@@ -3164,6 +3293,9 @@ impl NetworkTransport {
         plp_state: &mut PlpPauseState,
         out: &mut [u8],
     ) -> TdsResult<Option<usize>> {
+        if self.has_decode_limits() {
+            return Ok(None);
+        }
         loop {
             if let Some((used, written)) = plp_state
                 .plp_stream
@@ -3198,6 +3330,9 @@ impl NetworkTransport {
         end_column: usize,
         writer: &mut W,
     ) -> TdsResult<bool> {
+        if self.has_decode_limits() {
+            return Ok(false);
+        }
         if pause_state.decryptor.is_some() {
             return Ok(false);
         }
@@ -3273,7 +3408,8 @@ impl NetworkTransport {
         self.attention_settlement = None;
         // A ready read also wins over a zero timeout in await_read_or_interrupt.
         // A pre-cancelled read must take its existing ATTENTION settlement path.
-        if !cancel_handle.is_some_and(|handle| handle.cancel_token.is_cancelled())
+        if !self.has_decode_limits()
+            && !cancel_handle.is_some_and(|handle| handle.cancel_token.is_cancelled())
             && let Some((token, consumed)) = crate::io::token_stream::buffered_control_token(
                 self.tds_read_buffer.get_buffered_slice(),
             )
@@ -3302,7 +3438,7 @@ impl NetworkTransport {
         };
         let Some((deadline, completed)) = boundary else {
             self.known_dead = true;
-            return Err(*error);
+            return Err(self.decode_error_or(*error));
         };
 
         match completed {
@@ -3328,7 +3464,7 @@ impl NetworkTransport {
                 self.known_dead = true;
             }
         }
-        Err(*error)
+        Err(self.decode_error_or(*error))
     }
 
     /// Reads a DATACLASSIFICATION token when it is the next token, leaving any
@@ -3378,7 +3514,7 @@ impl NetworkTransport {
         };
         let Some((deadline, completed)) = boundary else {
             self.known_dead = true;
-            return Err(*error);
+            return Err(self.decode_error_or(*error));
         };
 
         // Either way the reader stops on a token boundary: the classification
@@ -3404,7 +3540,7 @@ impl NetworkTransport {
                 self.known_dead = true;
             }
         }
-        Err(*error)
+        Err(self.decode_error_or(*error))
     }
 
     pub(crate) async fn receive_row_into<W>(
@@ -3452,7 +3588,7 @@ impl NetworkTransport {
         };
         let Some((deadline, completed)) = boundary else {
             self.known_dead = true;
-            return Err(*error);
+            return Err(self.decode_error_or(*error));
         };
 
         match completed {
@@ -3472,7 +3608,7 @@ impl NetworkTransport {
                 self.known_dead = true;
             }
         }
-        Err(*error)
+        Err(self.decode_error_or(*error))
     }
 
     pub(crate) async fn receive_row_header(
@@ -3510,7 +3646,7 @@ impl NetworkTransport {
         };
         let Some((deadline, completed)) = boundary else {
             self.known_dead = true;
-            return Err(*error);
+            return Err(self.decode_error_or(*error));
         };
 
         match completed {
@@ -3536,7 +3672,7 @@ impl NetworkTransport {
                 self.known_dead = true;
             }
         }
-        Err(*error)
+        Err(self.decode_error_or(*error))
     }
 
     pub(crate) async fn resume_row_into<W>(
@@ -3572,7 +3708,7 @@ impl NetworkTransport {
         };
         let Some((deadline, completed)) = boundary else {
             self.known_dead = true;
-            return Err(*error);
+            return Err(self.decode_error_or(*error));
         };
 
         match completed {
@@ -3598,7 +3734,7 @@ impl NetworkTransport {
                 self.known_dead = true;
             }
         }
-        Err(*error)
+        Err(self.decode_error_or(*error))
     }
 
     pub(crate) async fn read_active_plp_bytes(
@@ -3630,7 +3766,7 @@ impl NetworkTransport {
         };
         let Some((deadline, completed)) = boundary else {
             self.known_dead = true;
-            return Err(*error);
+            return Err(self.decode_error_or(*error));
         };
 
         match completed {
@@ -3650,7 +3786,7 @@ impl NetworkTransport {
                 self.known_dead = true;
             }
         }
-        Err(*error)
+        Err(self.decode_error_or(*error))
     }
 }
 

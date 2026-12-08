@@ -176,7 +176,11 @@ where
         // Reserve conservatively; a large but valid `col_count` grows the vector
         // as columns are parsed, while a malformed count cannot force a huge
         // eager allocation. See `COLUMN_PREALLOC_CAP`.
-        let mut column_metadata = new_column_vec(col_count);
+        let mut column_metadata = if reader.has_decode_limits() {
+            crate::decode_limits::metadata_vec::<ColumnMetadata, _>(reader, col_count as usize, 0)?
+        } else {
+            new_column_vec(col_count)
+        };
 
         // Parse each column definition
         for _ in 0..col_count {
@@ -287,7 +291,11 @@ where
     T: TdsPacketReader + Send + Sync,
 {
     let entry_count = reader.read_uint16().await?;
-    let mut entries = new_cek_table_vec(entry_count);
+    let mut entries = if reader.has_decode_limits() {
+        crate::decode_limits::metadata_vec::<CekTableEntry, _>(reader, entry_count as usize, 0)?
+    } else {
+        new_cek_table_vec(entry_count)
+    };
     for _ in 0..entry_count {
         entries.push(parse_cek_table_entry(reader).await?);
     }
@@ -307,10 +315,15 @@ where
     reader.read_bytes(&mut cek_md_version).await?;
 
     let value_count = reader.read_byte().await?;
-    let mut encrypted_cek_values: Vec<EncryptedCekValue> = Vec::with_capacity(value_count as usize);
+    let mut encrypted_cek_values = crate::decode_limits::metadata_vec::<EncryptedCekValue, _>(
+        reader,
+        value_count as usize,
+        value_count as usize,
+    )?;
     for _ in 0..value_count {
         // Encrypted CEK blob (length-prefixed by a u16 byte count).
         let encrypted_len = reader.read_uint16().await? as usize;
+        reader.claim_metadata_bytes(encrypted_len)?;
         let mut encrypted_key = vec![0u8; encrypted_len];
         reader.read_bytes(&mut encrypted_key).await?;
 

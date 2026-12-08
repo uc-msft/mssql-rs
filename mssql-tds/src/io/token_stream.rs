@@ -468,6 +468,22 @@ pub(crate) async fn dispatch_token<R: TdsPacketReader + Send + Sync>(
         None => return Err(crate::token::tokens::no_parser_error(&token_type)),
     };
 
+    // Retained control-token collections can grow independently of their small
+    // wire representation. Include capacity growth before dispatch/retention.
+    use crate::token::tokens::{
+        DoneToken, EnvChangeToken, ErrorToken, InfoToken, ReturnValueToken, SessionStateToken,
+    };
+    let retained = match token_type {
+        TokenType::Done | TokenType::DoneProc | TokenType::DoneInProc => size_of::<DoneToken>(),
+        TokenType::Info => size_of::<InfoToken>(),
+        TokenType::Error => size_of::<ErrorToken>(),
+        TokenType::ReturnValue => size_of::<ReturnValueToken>(),
+        TokenType::EnvChange => size_of::<EnvChangeToken>(),
+        TokenType::SessionState => size_of::<SessionStateToken>(),
+        _ => 0,
+    };
+    reader.claim_metadata_bytes(retained * 4)?;
+
     debug!("Parsing token type: {:?}", &token_type);
 
     match parser {
@@ -790,6 +806,7 @@ async fn read_nbc_bitmap<R: TdsPacketReader + Send + Sync>(
         return Ok(cached);
     }
 
+    reader.claim_metadata_bytes(bitmap_len)?;
     let mut bitmap = zeroed_bitmap(bitmap_len);
     let buffer = Arc::get_mut(&mut bitmap).expect("a freshly allocated Arc is unique");
     fill_bitmap(reader, buffer).await?;

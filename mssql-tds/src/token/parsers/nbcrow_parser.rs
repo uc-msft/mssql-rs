@@ -58,11 +58,15 @@ impl<T: SqlTypeDecode + Sync, P: TdsPacketReader + Send + Sync> TokenParser<P>
         };
 
         let all_metadata = &column_metadata_token.columns;
+        reader.claim_metadata_bytes(
+            column_metadata_token.column_count as usize * size_of::<ColumnValues>(),
+        )?;
         let mut all_values: Vec<ColumnValues> =
             Vec::with_capacity(column_metadata_token.column_count as usize);
         let col_count = all_metadata.len();
 
         let bitmap_length = col_count.div_ceil(8);
+        reader.claim_metadata_bytes(bitmap_length)?;
         let mut bitmap: Vec<u8> = vec![0; bitmap_length];
         reader.read_bytes(bitmap.as_mut_slice()).await?;
         // let mut index = 0;

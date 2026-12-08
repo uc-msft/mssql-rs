@@ -68,6 +68,8 @@ impl<T: SqlTypeDecode + Sync, P: TdsPacketReader + Send + Sync> TokenParser<P>
             None
         };
 
+        reader
+            .claim_metadata_bytes(param_name.len().saturating_add(size_of::<ColumnMetadata>()))?;
         let column_metadata = ColumnMetadata {
             user_type,
             flags,
@@ -81,6 +83,11 @@ impl<T: SqlTypeDecode + Sync, P: TdsPacketReader + Send + Sync> TokenParser<P>
         // (the wire type); the connection then decrypts it into the real value.
         // For a plaintext parameter it decodes the value directly.
         let value = self.decoder.decode(reader, &column_metadata).await?;
+        if let Some(crypto) = column_metadata.crypto_metadata.as_ref()
+            && let crate::datatypes::column_values::ColumnValues::Bytes(cipher) = &value
+        {
+            crate::decode_limits::claim_decryption(reader, crypto.base_data_type, cipher.len())?;
+        }
 
         Ok(Tokens::from(ReturnValueToken {
             param_ordinal,

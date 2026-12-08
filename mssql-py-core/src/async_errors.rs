@@ -71,6 +71,7 @@ pub(crate) fn map_tds_error(
         | TdsError::TlsHandshakeError { .. }
         | TdsError::TimeoutError(_)
         | TdsError::OperationCancelledError(_)
+        | TdsError::DecodeLimitExceeded { .. }
         | TdsError::ConnectionClosed(_)
         | TdsError::CertificateNotFound { .. }
         | TdsError::InvalidCertificateFormat { .. }
@@ -183,6 +184,21 @@ mod tests {
 
         Python::attach(|py| assert!(error.is_instance_of::<OperationalError>(py)));
         assert!(error.to_string().contains("deadline exceeded"));
+    }
+
+    #[test]
+    fn maps_decode_limit_to_operational_error() {
+        let error = map_tds_error(
+            "fetch failed",
+            TdsError::DecodeLimitExceeded {
+                kind: mssql_tds::decode_limits::DecodeLimitKind::Column,
+                limit: 2,
+                attempted: 3,
+            },
+            Vec::new(),
+        );
+        Python::attach(|py| assert!(error.is_instance_of::<OperationalError>(py)));
+        assert!(error.to_string().contains("attempted 3 bytes, limit 2"));
     }
 
     #[test]

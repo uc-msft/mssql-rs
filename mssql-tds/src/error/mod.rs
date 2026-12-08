@@ -198,6 +198,17 @@ pub enum Error {
     #[error("Protocol Error: {0}")]
     ProtocolError(String),
 
+    /// A native decoding budget was exceeded. The connection must be discarded.
+    #[error("Decode limit exceeded ({kind:?}): attempted {attempted} bytes, limit {limit}")]
+    DecodeLimitExceeded {
+        /// Which configured budget was exceeded.
+        kind: crate::decode_limits::DecodeLimitKind,
+        /// Configured byte limit.
+        limit: usize,
+        /// Cumulative attempted charge (saturated on arithmetic overflow).
+        attempted: usize,
+    },
+
     /// TLS/SSL library error.
     #[error("TLS Error: {0}")]
     TlsError(#[from] native_tls::Error),

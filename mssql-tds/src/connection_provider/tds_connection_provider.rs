@@ -835,6 +835,7 @@ impl TdsConnectionProvider {
             diagnosis,
         )
         .await?;
+        transport.set_decode_limits(context.decode_limits.as_deref().copied());
 
         if diagnosis.is_some_and(|diagnosis| diagnosis.stops_at(DiagnosticStop::Transport)) {
             // Dropping the transport closes it at once; nothing was sent on it.

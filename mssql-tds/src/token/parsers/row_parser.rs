@@ -130,6 +130,9 @@ impl<D: SqlTypeDecode + Default + Send + Sync, P: TdsPacketReader + Send + Sync>
         let all_metadata = &column_metadata_token.columns;
 
         // Pre-allocate vector for column values
+        reader.claim_metadata_bytes(
+            column_metadata_token.column_count as usize * size_of::<ColumnValues>(),
+        )?;
         let mut all_values: Vec<ColumnValues> =
             Vec::with_capacity(column_metadata_token.column_count as usize);
 

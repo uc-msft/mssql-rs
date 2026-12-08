@@ -13,6 +13,18 @@ macro_rules! define_tds_packet_reader {
     ($visibility:vis) => {
         /// Low-level TDS packet reading operations.
         $visibility trait TdsPacketReader {
+            /// Whether this reader enforces a response budget.
+            fn has_decode_limits(&self) -> bool { false }
+
+            /// Starts a column; does not reset the response budget.
+            fn begin_decode_value(&mut self, _data_type: crate::datatypes::sqldatatypes::TdsDataType) {}
+
+            /// Reserves value bytes before allocating, borrowing, or delivering them.
+            fn claim_value_bytes(&mut self, _bytes: usize) -> TdsResult<()> { Ok(()) }
+
+            /// Charges metadata storage before allocating it.
+            fn claim_metadata_bytes(&mut self, _bytes: usize) -> TdsResult<()> { Ok(()) }
+
             /// Bytes available for non-consuming column decoding. Readers without
             /// a contiguous buffer retain the asynchronous decode path.
             #[inline]

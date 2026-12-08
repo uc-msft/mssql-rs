@@ -802,12 +802,13 @@ async fn attempt_within<T>(
 
 impl TdsClient {
     pub(crate) fn new(
-        transport: AnyTransport,
+        mut transport: AnyTransport,
         negotiated_settings: NegotiatedSettings,
         execution_context: ExecutionContext,
         client_context: ClientContext,
         login_session_state_tokens: Vec<SessionStateToken>,
     ) -> Self {
+        transport.set_decode_limits(client_context.decode_limits.as_deref().copied());
         if let Some(trace) = &client_context.connection_trace {
             trace.establish(negotiated_settings.client_connection_id);
         }
@@ -1049,6 +1050,12 @@ impl TdsClient {
         session_state_tokens: &[crate::token::tokens::SessionStateToken],
     ) -> TdsResult<()> {
         self.transport = transport;
+        self.transport.set_decode_limits(
+            self.recovery_context
+                .client_context
+                .as_ref()
+                .and_then(|context| context.decode_limits.as_deref().copied()),
+        );
         let database_changes = self.negotiated_settings.database_change_count;
         self.negotiated_settings = settings;
         // A recovered session is a *different* session — new login, so the
@@ -1615,6 +1622,7 @@ impl TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<Duration> {
+        self.transport.begin_decode_response();
         // Request boundary. `begin_command` misses the cursor RPCs (they never
         // call it) and this misses the transaction ops (they deliberately skip
         // recovery), so the settle lives in both; it is idempotent, so a path
@@ -6487,11 +6495,17 @@ impl TdsClient {
     // Not instrumented: the span pushes ResultSet::next_row over the 4 KiB
     // hot-path future budget. Successful rows still emit `Row Received`.
     pub(crate) async fn get_next_row(&mut self) -> TdsResult<Option<Vec<ColumnValues>>> {
+        if self.current_result_set_has_been_read_till_end {
+            return Ok(None);
+        }
         let col_count = self
             .current_metadata
             .as_ref()
             .map(|m| m.columns.len())
             .unwrap_or(0);
+        self.transport
+            .claim_decode_metadata(col_count.saturating_mul(size_of::<ColumnValues>()))
+            .map_err(|error| self.fail_read(error))?;
         let mut writer = DefaultRowWriter::new(col_count);
         if self.next_row_into(&mut writer).await? {
             Ok(Some(writer.take_row()))
@@ -8885,6 +8899,9 @@ impl TdsClient {
     /// errors through here; an error raised before anything is read leaves the
     /// stream intact and does not.
     fn end_walk_on_read_error(&mut self, error: crate::error::Error) -> crate::error::Error {
+        if matches!(error, crate::error::Error::DecodeLimitExceeded { .. }) {
+            return self.abandon_failed_statement(error);
+        }
         if self.batch_error_mode == BatchErrorMode::Continue
             && !matches!(error, crate::error::Error::SqlServerError { .. })
         {
@@ -9128,6 +9145,7 @@ impl TdsClient {
     /// new session *after* this point, so those remain visible as part of the
     /// command that triggered the reconnect.
     fn begin_command(&mut self) {
+        self.transport.begin_decode_response();
         self.prepared_batch = None;
         self.settle_abandoned_reset_verification();
         self.interrupted_read_settled = false;

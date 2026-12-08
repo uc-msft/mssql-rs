@@ -44,6 +44,29 @@ pub(crate) enum AnyTransport {
 }
 
 impl AnyTransport {
+    pub(crate) fn claim_decode_metadata(&mut self, bytes: usize) -> TdsResult<()> {
+        match self {
+            Self::Network(transport) => transport.claim_metadata_bytes(bytes),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(_) => Ok(()),
+        }
+    }
+    pub(crate) fn set_decode_limits(&mut self, limits: Option<crate::decode_limits::DecodeLimits>) {
+        match self {
+            Self::Network(transport) => transport.set_decode_limits(limits),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(_) => {}
+        }
+    }
+
+    pub(crate) fn begin_decode_response(&mut self) {
+        match self {
+            Self::Network(transport) => transport.begin_decode_response(),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(_) => {}
+        }
+    }
+
     pub(crate) fn network(transport: NetworkTransport) -> Self {
         Self::Network(transport)
     }

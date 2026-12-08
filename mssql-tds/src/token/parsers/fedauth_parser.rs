@@ -65,6 +65,7 @@ where
             )));
         }
 
+        reader.claim_metadata_bytes(data_left as usize)?;
         let mut token_data: Vec<u8> = vec![0; data_left as usize];
         reader.read_bytes(&mut token_data[0..]).await?;
 
@@ -144,6 +145,7 @@ where
                         "FedAuth string data out of bounds",
                     )
                 })?;
+            reader.claim_metadata_bytes(string_bytes.len().saturating_mul(4))?;
             let u16_slice: Vec<u16> = string_bytes
                 .chunks_exact(2)
                 .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))

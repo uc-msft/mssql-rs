@@ -62,6 +62,27 @@ before connecting; certificate validation remains enabled.
 cancellation, and other per-command settings. Use `advance()` for subsequent
 results in a batch. See the [API reference](https://docs.rs/mssql-tds).
 
+## Bounded responses
+
+This source revision adds opt-in native decoding budgets; registry version 0.4.0
+does not include them. Set `ClientContext.decode_limits` before connecting:
+
+```rust
+use mssql_tds::decode_limits::DecodeLimits;
+
+let mut context = mssql_tds::connection::client_context::ClientContext::default();
+context.decode_limits = Some(Box::new(DecodeLimits {
+    max_response_bytes: 2_162_688,
+    max_column_bytes: 2_162_688,
+}));
+```
+
+Budgets include wire bytes and conservative allocation reservations, not CSV or
+serialized-output size. They cover every result set and unread-result drain.
+Exceeding either returns `Error::DecodeLimitExceeded` and retires the connection;
+discard it from any pool. `None` preserves existing behavior.
+See [accounting and lifecycle](https://github.com/uc-msft/mssql-rs/blob/uc-msft-bounded-tds-decoding/mssql-tds/docs/connection-behavior.md#native-decoding-budgets).
+
 ## Feature flags
 
 | Feature | Default | Purpose |

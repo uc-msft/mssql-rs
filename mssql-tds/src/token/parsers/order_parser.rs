@@ -24,6 +24,7 @@ where
         let col_count = length / 2;
         let mut columns = vec![];
         for _ in 0..col_count {
+            reader.claim_metadata_bytes(4 * size_of::<u16>())?;
             columns.push(reader.read_uint16().await?);
         }
         Ok(Tokens::from(OrderToken {

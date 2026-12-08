@@ -75,6 +75,7 @@ where
 
         // Read token data
         let data = if length > 0 {
+            reader.claim_metadata_bytes(length as usize)?;
             let mut buffer = vec![0u8; length as usize];
             reader.read_bytes(&mut buffer).await?;
             buffer

@@ -294,6 +294,7 @@ where
                          {routing_data_length}"
                     )));
                 }
+                reader.claim_metadata_bytes(usize::from(routing_data_length).saturating_mul(4))?;
                 let mut routing_data = vec![0u8; usize::from(routing_data_length)];
                 if reader.read_bytes(&mut routing_data).await? != routing_data.len() {
                     return Err(malformed_routing("truncated routing data"));

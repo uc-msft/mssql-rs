@@ -212,6 +212,7 @@ async fn read_b_varchar<T: TdsPacketReader + Send + Sync>(
     // At most 255 UTF-16 code units, so the byte count cannot overflow.
     budget.claim(character_count * 2, field)?;
 
+    reader.claim_metadata_bytes(character_count.saturating_mul(8))?;
     let mut units = Vec::with_capacity(character_count);
     for _ in 0..character_count {
         units.push(reader.read_uint16().await?);
@@ -284,7 +285,11 @@ impl DataClassificationTokenParser {
 
         let label_count = read_u16(reader, &mut budget, Field::LabelCount).await?;
         budget.validate_collection(label_count, 2, Field::LabelCount)?;
-        let mut sensitivity_labels = Vec::with_capacity(preallocated(label_count));
+        let mut sensitivity_labels = crate::decode_limits::metadata_vec::<SensitivityLabel, _>(
+            reader,
+            label_count as usize,
+            preallocated(label_count),
+        )?;
         for index in 0..label_count {
             sensitivity_labels.push(SensitivityLabel {
                 name: read_b_varchar(reader, &mut budget, Field::LabelName(index)).await?,
@@ -295,7 +300,11 @@ impl DataClassificationTokenParser {
         let information_type_count =
             read_u16(reader, &mut budget, Field::InformationTypeCount).await?;
         budget.validate_collection(information_type_count, 2, Field::InformationTypeCount)?;
-        let mut information_types = Vec::with_capacity(preallocated(information_type_count));
+        let mut information_types = crate::decode_limits::metadata_vec::<InformationType, _>(
+            reader,
+            information_type_count as usize,
+            preallocated(information_type_count),
+        )?;
         for index in 0..information_type_count {
             information_types.push(InformationType {
                 name: read_b_varchar(reader, &mut budget, Field::InformationTypeName(index))
@@ -317,13 +326,21 @@ impl DataClassificationTokenParser {
 
         let column_count = read_u16(reader, &mut budget, Field::ColumnCount).await?;
         budget.validate_collection(column_count, 2, Field::ColumnCount)?;
-        let mut columns = Vec::with_capacity(preallocated(column_count));
+        let mut columns = crate::decode_limits::metadata_vec::<ColumnSensitivity, _>(
+            reader,
+            column_count as usize,
+            preallocated(column_count),
+        )?;
         for column in 0..column_count {
             let count_field = Field::PropertyCount { column };
             let property_count = read_u16(reader, &mut budget, count_field).await?;
             budget.validate_collection(property_count, property_bytes, count_field)?;
 
-            let mut properties = Vec::with_capacity(preallocated(property_count));
+            let mut properties = crate::decode_limits::metadata_vec::<SensitivityProperty, _>(
+                reader,
+                property_count as usize,
+                preallocated(property_count),
+            )?;
             for property in 0..property_count {
                 let label_field = Field::LabelIndex { column, property };
                 let label_index = read_u16(reader, &mut budget, label_field).await?;

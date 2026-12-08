@@ -120,6 +120,11 @@ where
                 )));
             }
 
+            reader.claim_metadata_bytes(
+                (state_len as usize)
+                    .saturating_mul(2)
+                    .saturating_add(4 * size_of::<SessionStateEntry>()),
+            )?;
             let mut data = vec![0u8; state_len as usize];
             if state_len > 0 {
                 reader.read_bytes(&mut data).await?;

@@ -251,6 +251,9 @@ impl ClientContextValidator for DefaultClientContextValidator {
 /// Construct via [`ClientContext::with_data_source()`] and pass to
 /// [`TdsConnectionProvider::create_client()`](crate::connection_provider::tds_connection_provider::TdsConnectionProvider::create_client).
 pub struct ClientContext {
+    /// Opt-in native response decoding limits. `None` preserves unlimited decoding.
+    /// A limit error retires the connection, including when encountered while draining.
+    pub decode_limits: Option<Box<crate::decode_limits::DecodeLimits>>,
     // Follows ClientContext's pinned-box ownership convention. Arc is already
     // pointer-sized: this adds an allocation on setup/clone, not a size saving.
     #[allow(clippy::redundant_allocation)]
@@ -558,6 +561,7 @@ impl ClientContext {
     /// ```
     pub fn with_data_source(data_source: &str) -> ClientContext {
         ClientContext {
+            decode_limits: None,
             connection_trace: None,
             application_intent: ApplicationIntent::ReadWrite,
             application_name: "TDSX Rust Client".to_string(),
@@ -625,6 +629,7 @@ impl ClientContext {
     )]
     pub fn new() -> ClientContext {
         ClientContext {
+            decode_limits: None,
             connection_trace: None,
             application_intent: ApplicationIntent::ReadWrite,
             application_name: "TDSX Rust Client".to_string(),
@@ -941,6 +946,7 @@ impl ClientContext {
 impl Clone for ClientContext {
     fn clone(&self) -> Self {
         ClientContext {
+            decode_limits: self.decode_limits.clone(),
             connection_trace: self.connection_trace.clone(),
             application_intent: self.application_intent,
             application_name: self.application_name.clone(),

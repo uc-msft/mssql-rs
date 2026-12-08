@@ -245,3 +245,115 @@ and the `mssql-py-core` cursor, not just ODBC. Applications using those bindings
 can therefore receive leading characters that were previously stripped or decoded
 under the wrong encoding. Malformed-sequence handling is unchanged; preserving
 raw unpaired UTF-16 units in ODBC `SQL_C_WCHAR` buffers is a separate behavior.
+
+## Native decoding budgets
+
+`ClientContext.decode_limits: Option<Box<DecodeLimits>>` opts a connection into
+native limits. Import `DecodeLimits` and `DecodeLimitKind` from
+`mssql_tds::decode_limits`. Both derive `Clone`, `Copy`, `Debug`, `PartialEq` and
+`Eq`. Configure the context before creating the client; clones used for login
+recovery retain the same configuration. `None` is the compatibility default.
+
+`max_response_bytes` limits cumulative response accounting. `max_column_bytes`
+independently limits each cell or output parameter's value reservation. Zero is
+a real bound, not an unlimited sentinel: zero response rejects the first
+consumed byte; zero column still permits null and empty values with no value
+reservation. Exactly reaching a budget succeeds; the first excess fails.
+
+### Accounting
+
+The aggregate includes consumed TDS payload bytes (excluding packet headers),
+value reservations, metadata and row storage reservations, and control-token
+retention allowances. Known payload lengths and metadata counts are checked
+before allocating; unknown PLP lengths are checked cumulatively before each
+chunk reserve. Direct `RowWriter` destinations, decoder fallbacks, pull cursors,
+skips, and drains use the same checks.
+
+Value reservations use these conservative byte allowances:
+
+| Value | Reservation |
+|---|---|
+| Binary, native JSON, UDT, scalar | Input value bytes |
+| UTF-16 strings, XML | `3 * ceil(total_input_bytes / 2)` |
+| Narrow/codepage strings | `3 * total_input_bytes` |
+| Vector elements | `2 * element_input_bytes` |
+
+UTF-16 rounding is over the whole value, not each chunk. It includes a possible
+three-byte replacement character for an odd trailing byte. Vector allowance
+covers float16-to-f32 expansion; existing native JSON and vector negotiation
+semantics are unchanged. String conversion remains lazy; the reservation does
+not force transcoding. Encrypted values first reserve their ciphertext, then
+reserve decryption/authentication scratch and a plaintext allowance using the
+ciphertext length as an upper bound and the base type's expansion rule.
+
+Metadata reservations include typed column/CEK/classification arrays, names,
+raw buffers and Unicode scratch/output, row slots, and retained control-token
+capacity growth. These implementation-dependent reservations can change with
+type layout and platform. They are intentionally conservative, not a promise of
+exact heap usage, RSS, or exact serialized-output size. Fixed transport/TLS
+buffers, allocator overhead, user-provided writers/key-store providers, and
+allocations performed by consumers after delivery are outside the accounting.
+Applications still need their own output and concurrency bounds.
+
+Consequently, a `2_162_688` aggregate setting can reject a response smaller than
+2,162,688 wire bytes. It is not interchangeable with PostgreSQL wire-message or
+CSV limits. Consumers should configure only their bounded-query pools and keep
+their separate output-size checks.
+
+### Lifecycle and errors
+
+The login token phase has its own budget. A fresh command begins a fresh budget
+only at an existing new-request boundary, after the previous response has been
+settled. Multiple result sets, output parameters, metadata, unread-row cleanup,
+`close_query`, cursor continuation and ATTENTION settlement share that request's
+budget. Reader resets and pool reset preparation do not reset it. Cursor RPCs
+are separate requests, while streaming chunks and a batched response are not.
+
+Failures are structured:
+
+```rust
+use mssql_tds::decode_limits::DecodeLimitKind;
+use mssql_tds::error::Error;
+
+fn is_limit(error: &Error) -> bool {
+    matches!(error, Error::DecodeLimitExceeded {
+        kind: DecodeLimitKind::Response | DecodeLimitKind::Column,
+        limit: _,
+        attempted: _,
+    })
+}
+```
+
+`limit` is the configured cap. `attempted` is the rejected cumulative reservation
+for `Column`, or cumulative wire-plus-reservations accounting for `Response`;
+arithmetic overflow is reported as `usize::MAX`. The first failure is sticky.
+The transport immediately drops its socket and sets the native known-dead flag
+before propagating the error. The client also abandons the partial response and
+disables recovery from the desynchronized state. A limit hit while settling
+cancellation takes precedence over that cancellation error. Pool reset cannot
+revive the connection: `TdsClient::is_connection_dead()` remains true. Classify
+these errors as fatal/nontransient, not SQL Server errors, and discard the client.
+
+Configured connections intentionally use the checked asynchronous decoder,
+including when bytes are already buffered; synchronous `try_*` cursor methods
+may return `Pending`. Unconfigured connections retain their existing buffered
+fast paths. This trades bounded-mode throughput for one auditable enforcement
+path, without changing ordinary clients.
+
+### Source provenance
+
+This change remains on the 0.4.0 source line. The downloaded crates.io archive
+has SHA-256
+`812c3993a5f6d98e14da9d8ab0bf9f9f536e49c18240f34af9bae301e4d35ae8`.
+Its `.cargo_vcs_info.json` claims
+`02d8a71b2588f5c700cbad637daccc242847c021`, which the upstream Git fetch rejected
+as `not our ref` and the GitHub commit API could not find.
+
+The actual reachable base is
+`a08c47b212fa2565073daa5f71887363ccf60ae0`. All 170 comparable packaged files,
+including every `src/` file, `Cargo.toml.orig`, and `build.rs`, match that commit
+byte-for-byte. The packaged license matches the repository-root `LICENSE`.
+Cargo-generated normalized `Cargo.toml`, `Cargo.lock`, and VCS metadata are
+packaging artifacts rather than source comparisons. No import commit or
+ancestry to the unavailable claimed SHA is asserted, and no 0.6.0 source was
+mixed into this change.
